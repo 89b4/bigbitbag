@@ -5,7 +5,7 @@ import re
 
 import mkdocs_gen_files
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent / "docs"
 SKIP_DIRS = {".git", "site", ".github", "__pycache__"}
 INDEX_NAMES = {"index.md", "README.md"}
 

@@ -1,13 +1,6 @@
 site_name: bigbitbag
 site_url: https://89b4.github.io/bigbitbag/
-docs_dir: .
-exclude_docs: |
-  /.git*
-  /.github*
-  /mkdocs.yml
-  /gen_indexes.py
-  /requirements.txt
-  /site*
+docs_dir: docs
 plugins:
   - search
   - gen-files:
