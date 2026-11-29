@@ -1,3 +1,5 @@
+# Linux 学习记录
+
 ### Linux用户配置命令
 
 刚开始给系统配置root的密码：`sudo passwd root`

@@ -1,0 +1,29 @@
+site_name: bigbitbag
+site_url: https://89b4.github.io/bigbitbag/
+docs_dir: .
+exclude_docs: |
+  /.git*
+  /.github*
+  /mkdocs.yml
+  /gen_indexes.py
+  /requirements.txt
+  /site*
+plugins:
+  - search
+  - gen-files:
+      scripts:
+        - gen_indexes.py
+theme:
+  name: material
+  navigation_depth: 6
+  features:
+    - navigation.indexes
+    - navigation.prune
+    - navigation.path
+    - navigation.top
+markdown_extensions:
+  - toc:
+      permalink: true
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
