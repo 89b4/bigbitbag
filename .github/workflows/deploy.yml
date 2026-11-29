@@ -18,19 +18,310 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      DISABLE_MKDOCS_2_WARNING: "true"
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-      - run: pip install -r requirements.txt
-      - run: python -m mkdocs build
+      - name: Build site
+        run: |
+          cat > "$RUNNER_TEMP/build_site.py" <<'PY'
+          """Build a minimal directory-tree site from docs/ using only the standard library."""
+          from __future__ import annotations
+          
+          import html
+          import os
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+          
+          ROOT = Path(os.environ.get("SITE_SRC", Path(__file__).resolve().parent))
+          SRC = ROOT
+          OUT = Path(os.environ.get("SITE_OUT", ROOT / "site"))
+          SKIP_DIRS = {".git", ".github", "__pycache__", "site"}
+          
+          
+          def skipped(path: Path) -> bool:
+              return path == OUT or any(part in SKIP_DIRS for part in path.relative_to(SRC).parts)
+          
+          STYLE = """
+          body { margin: 2rem auto; max-width: 860px; padding: 0 1rem; color: #222;
+                 font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+          a { color: #0645ad; text-decoration: none; }
+          a:hover { text-decoration: underline; }
+          .tree { font-family: ui-monospace, Consolas, monospace; }
+          .tree div { white-space: pre; }
+          article { overflow-wrap: anywhere; }
+          article pre { background: #f6f6f6; padding: .8rem; overflow-x: auto; }
+          article pre code { font-family: ui-monospace, Consolas, monospace; }
+          article :not(pre) > code { background: #f6f6f6; padding: .1em .3em; }
+          article table { border-collapse: collapse; }
+          article th, article td { border: 1px solid #ccc; padding: .3rem .6rem; text-align: left; }
+          article img { max-width: 100%; }
+          .back { font-family: ui-monospace, Consolas, monospace; }
+          .doc { display: grid; grid-template-columns: 180px 1fr; gap: 2rem; align-items: start; }
+          .toc { position: sticky; top: 1rem; font-size: 13px; border-left: 1px solid #ddd; padding-left: .8rem; }
+          .toc a { display: block; margin: .2rem 0; }
+          .top { position: fixed; right: 1rem; bottom: 1rem; background: #fff; border: 1px solid #ccc;
+                 border-radius: 4px; padding: .3rem .6rem; }
+          @media (max-width: 700px) { .doc { display: block; } .toc { position: static; margin-bottom: 1rem; } }
+          """
+          
+          
+          def page(title: str, body: str) -> str:
+              return (
+                  "<!doctype html>\n<meta charset=\"utf-8\">\n"
+                  "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+                  f"<title>{html.escape(title)}</title>\n"
+                  f"<style>{STYLE}</style>\n{body}\n"
+              )
+          
+          
+          HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+          ITEM = re.compile(r"^(\s*)([-*+]|\d+\.)\s+(.*)$")
+          FENCE = "```"
+          
+          
+          def inline(text: str) -> str:
+              stash: list[str] = []
+          
+              def keep(value: str) -> str:
+                  stash.append(value)
+                  return f"\x00{len(stash) - 1}\x00"
+          
+              s = html.escape(text, quote=True)
+              s = re.sub(r"`([^`]+)`", lambda m: keep(f"<code>{m.group(1)}</code>"), s)
+              s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", lambda m: keep(f'<img src="{m.group(2)}" alt="{m.group(1)}">'), s)
+              s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", lambda m: keep(f'<a href="{m.group(2)}">{m.group(1)}</a>'), s)
+              s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+              s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", s)
+              s = re.sub(r"~~(.+?)~~", r"<del>\1</del>", s)
+              while "\x00" in s:
+                  updated = re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], s)
+                  if updated == s:
+                      break
+                  s = updated
+              return s
+          
+          
+          def table_at(lines: list[str], i: int) -> bool:
+              if i + 1 >= len(lines) or "|" not in lines[i]:
+                  return False
+              cells = [c.strip() for c in lines[i + 1].strip().strip("|").split("|")]
+              return bool(cells) and all(re.fullmatch(r":?-+:?", c) for c in cells)
+          
+          
+          def cells(line: str) -> list[str]:
+              return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+          
+          
+          def list_at(line: str) -> bool:
+              return bool(ITEM.match(line))
+          
+          
+          def block_start(lines: list[str], i: int) -> bool:
+              line = lines[i]
+              return (
+                  line.startswith(FENCE)
+                  or bool(HEADING.match(line))
+                  or bool(re.fullmatch(r"\s*([-*_])\1{2,}\s*", line))
+                  or line.lstrip().startswith(">")
+                  or list_at(line)
+                  or table_at(lines, i)
+              )
+          
+          
+          def render_list(lines: list[str], i: int, toc: list[tuple[int, str, str]]) -> tuple[str, int]:
+              first = ITEM.match(lines[i])
+              assert first is not None
+              indent = len(first.group(1))
+              ordered = first.group(2).endswith(".")
+              items: list[str] = []
+              while i < len(lines):
+                  match = ITEM.match(lines[i])
+                  if not match or len(match.group(1)) != indent or match.group(2).endswith(".") != ordered:
+                      break
+                  content = match.group(3)
+                  i += 1
+                  children: list[str] = []
+                  while i < len(lines) and lines[i].strip():
+                      child_match = ITEM.match(lines[i])
+                      child_indent = len(child_match.group(1)) if child_match else len(lines[i]) - len(lines[i].lstrip())
+                      if child_indent <= indent:
+                          break
+                      children.append(lines[i][indent + 2 :] if len(lines[i]) > indent + 2 else "")
+                      i += 1
+                  task = re.match(r"^\[([ xX])\]\s+(.*)$", content)
+                  if task:
+                      checked = " checked" if task.group(1).lower() == "x" else ""
+                      body = f'<input type="checkbox" disabled{checked}> {inline(task.group(2))}'
+                  else:
+                      body = inline(content)
+                  if children:
+                      body += render_blocks(children, toc)
+                  items.append(f"<li>{body}</li>")
+                  while i < len(lines) and not lines[i].strip():
+                      j = i
+                      while j < len(lines) and not lines[j].strip():
+                          j += 1
+                      nxt = ITEM.match(lines[j]) if j < len(lines) else None
+                      if nxt and len(nxt.group(1)) == indent:
+                          i = j
+                      else:
+                          break
+              tag = "ol" if ordered else "ul"
+              return f"<{tag}>" + "".join(items) + f"</{tag}>", i
+          
+          
+          def render_blocks(lines: list[str], toc: list[tuple[int, str, str]] | None = None) -> str:
+              if toc is None:
+                  toc = []
+              out: list[str] = []
+              i = 0
+              while i < len(lines):
+                  line = lines[i]
+                  if not line.strip():
+                      i += 1
+                      continue
+                  if line.startswith(FENCE):
+                      language = line[len(FENCE) :].strip()
+                      code: list[str] = []
+                      i += 1
+                      while i < len(lines) and not lines[i].startswith(FENCE):
+                          code.append(lines[i])
+                          i += 1
+                      i += 1
+                      cls = f' class="language-{html.escape(language, quote=True)}"' if language else ""
+                      out.append(f"<pre><code{cls}>{html.escape(chr(10).join(code))}</code></pre>")
+                      continue
+                  heading = HEADING.match(line)
+                  if heading:
+                      level = len(heading.group(1))
+                      title = inline(heading.group(2))
+                      text = html.unescape(re.sub(r"<[^>]+>", "", title)).strip()
+                      base = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "-", text).strip("-").lower() or "section"
+                      anchor = base
+                      duplicate = 2
+                      while any(existing == anchor for _, existing, _ in toc):
+                          anchor = f"{base}-{duplicate}"
+                          duplicate += 1
+                      toc.append((level, anchor, text))
+                      out.append(f'<h{level} id="{anchor}">{title}</h{level}>')
+                      i += 1
+                      continue
+                  if re.fullmatch(r"\s*([-*_])\1{2,}\s*", line):
+                      out.append("<hr>")
+                      i += 1
+                      continue
+                  if line.lstrip().startswith(">"):
+                      quote: list[str] = []
+                      while i < len(lines) and lines[i].lstrip().startswith(">"):
+                          quote.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                          i += 1
+                      out.append(f"<blockquote>{render_blocks(quote, toc)}</blockquote>")
+                      continue
+                  if list_at(line):
+                      fragment, i = render_list(lines, i, toc)
+                      out.append(fragment)
+                      continue
+                  if table_at(lines, i):
+                      header = cells(lines[i])
+                      i += 2
+                      rows: list[str] = []
+                      while i < len(lines) and lines[i].strip().startswith("|"):
+                          rows.append("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in cells(lines[i])) + "</tr>")
+                          i += 1
+                      out.append(
+                          "<table><thead><tr>" + "".join(f"<th>{inline(c)}</th>" for c in header) + "</tr></thead><tbody>"
+                          + "".join(rows) + "</tbody></table>"
+                      )
+                      continue
+                  paragraph = [line]
+                  i += 1
+                  while i < len(lines) and lines[i].strip() and not block_start(lines, i):
+                      paragraph.append(lines[i])
+                      i += 1
+                  out.append(f"<p>{inline(' '.join(paragraph))}</p>")
+              return "\n".join(out)
+          
+          
+          def write(path: Path, content: str) -> None:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(content, encoding="utf-8")
+          
+          
+          def build() -> None:
+              if OUT.exists():
+                  for child in OUT.iterdir():
+                      if child.is_dir():
+                          shutil.rmtree(child)
+                      else:
+                          child.unlink()
+              else:
+                  OUT.mkdir(parents=True)
+          
+              directories = [SRC] + [p for p in SRC.rglob("*") if p.is_dir() and not skipped(p)]
+              for directory in directories:
+                  target_dir = OUT / directory.relative_to(SRC)
+                  target_dir.mkdir(parents=True, exist_ok=True)
+                  child_dirs = sorted(
+                      (p for p in directory.iterdir() if p.is_dir() and not skipped(p)),
+                      key=lambda p: p.name.lower(),
+                  )
+                  files = sorted((p for p in directory.iterdir() if p.suffix.lower() == ".md"), key=lambda p: p.name.lower())
+                  rows = ['<div><a href="index.html">.</a></div>']
+                  parent = "index.html" if directory == SRC else "../index.html"
+                  rows.append(f'<div><a href="{parent}">..</a></div>')
+                  for child in child_dirs:
+                      rows.append(f'<div><a href="{html.escape(child.name, quote=True)}/index.html">{html.escape(child.name)}/</a></div>')
+                  for md in files:
+                      name = "index-md.html" if md.stem.lower() == "index" else md.stem + ".html"
+                      rows.append(f'<div><a href="{html.escape(name, quote=True)}">{html.escape(md.name)}</a></div>')
+                      toc: list[tuple[int, str, str]] = []
+                      article = render_blocks(md.read_text(encoding="utf-8").splitlines(), toc)
+                      nav = ""
+                      if toc:
+                          links = "".join(
+                              f'<a style="margin-left:{(level - 1) * 10}px" href="#{anchor}">{html.escape(text)}</a>'
+                              for level, anchor, text in toc
+                          )
+                          nav = f'<nav class="toc">{links}</nav>'
+                      body = (
+                          '<p class="back"><a href="index.html">← 返回目录</a></p>\n'
+                          f'<div class="doc">{nav}<article>{article}</article></div>\n'
+                          '<a class="top" href="#">↑ 回到顶部</a>'
+                      )
+                      write(target_dir / name, page(md.name, body))
+                  write(target_dir / "index.html", page(directory.name or "目录", '<nav class="tree">' + "\n".join(rows) + "</nav>"))
+          
+          
+          def notes() -> list[Path]:
+              return sorted(p for p in SRC.rglob("*.md") if not skipped(p))
+          
+          
+          def check() -> None:
+              for md in notes():
+                  toc: list[tuple[int, str, str]] = []
+                  rendered = render_blocks(md.read_text(encoding="utf-8").splitlines(), toc)
+                  assert rendered.strip(), md
+                  assert "\x00" not in rendered, md
+                  assert all(f'id="{anchor}"' in rendered for _, anchor, _ in toc), md
+              print(f"checked {len(notes())} markdown files")
+          
+          
+          if __name__ == "__main__":
+              if "--check" in sys.argv:
+                  check()
+              else:
+                  build()
+          PY
+          SITE_SRC="$GITHUB_WORKSPACE" python "$RUNNER_TEMP/build_site.py" --check
+          SITE_SRC="$GITHUB_WORKSPACE" SITE_OUT="$RUNNER_TEMP/site" python "$RUNNER_TEMP/build_site.py"
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: ${{ runner.temp }}/site
 
   deploy:
     needs: build
